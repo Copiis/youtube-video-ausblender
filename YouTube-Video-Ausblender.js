@@ -5,7 +5,7 @@
 // @name:fr Masqueur de Vidéos YouTube avec Icône 🚫 et Basculeur de Shorts
 // @name:it Nascondi Video YouTube con Icona 🚫 e Interruttore Shorts
 // @namespace https://github.com/Copiis/youtube-video-ausblender
-// @version 2026.10.24
+// @version 2026.12.02
 // @description Hide videos using YouTube's native "Not interested"; convenient 🚫 button + Shorts toggle
 // @description:de Videos über YouTubes natives "Nicht interessiert" ausblenden; praktischer 🚫-Button + Shorts-Umschalter
 // @description:es Oculta vídeos usando el mecanismo nativo "No me interesa" de YouTube con botón 🚫 + alternador de Shorts
@@ -79,12 +79,31 @@
         return path === '/watch' || path.startsWith('/shorts/') || path === '/live';
     }
 
+    function isBrowseFeedShown() {
+        const browse = document.querySelector('ytd-browse');
+        if (!browse || browse.hasAttribute('hidden')) return false;
+        const rect = browse.getBoundingClientRect();
+        if (rect.width < 80 || rect.height < 80) return false;
+        const watch = document.querySelector('ytd-watch-flexy');
+        if (!watch || watch.hasAttribute('hidden')) return true;
+        const watchRect = watch.getBoundingClientRect();
+        const watchOnScreen = watchRect.height > 200 && watchRect.bottom > 0 && watchRect.top < window.innerHeight;
+        return !watchOnScreen;
+    }
+
+    function feedIsOpen() {
+        return !isPlaybackPage() || isBrowseFeedShown();
+    }
+
     function shouldShowHideButtons() {
         return shouldRunFeedMaintenance();
     }
 
     function shouldRunFeedMaintenance() {
-        return feedMaintenanceEnabled && !isPlaybackPage() && !isNavigationGuardActive();
+        if (!feedMaintenanceEnabled) return false;
+        if (!feedIsOpen()) return false;
+        if (isNavigationGuardActive() && !isBrowseFeedShown()) return false;
+        return true;
     }
 
     function removeMastheadButtons() {
@@ -236,12 +255,15 @@
         const img = host.tagName === 'IMG' ? host : host.querySelector('img');
         // Kein img im offenen DOM: Komponente mit Shadow-Bild, Button trotzdem setzen.
         if (!img) return true;
-        return isYtThumbnailSrc(img.currentSrc || img.getAttribute('src') || '');
+        if (img.complete && img.naturalWidth > 0) return true;
+        const src = img.currentSrc || img.getAttribute('src') || '';
+        if (isYtThumbnailSrc(src)) return true;
+        return isYtThumbnailSrc(img.getAttribute('srcset') || '');
     }
 
     function isReadyForButton(element) {
         if (!shouldShowHideButtons()) return false;
-        if (isNavigationGuardActive()) return false;
+        if (isNavigationGuardActive() && !isBrowseFeedShown()) return false;
         if (!isButtonableFeedContainer(element)) return false;
         if (!extractVideoId(element)) return false;
         if (!thumbnailAllowsButton(element)) return false;
@@ -783,7 +805,7 @@
                 });
             }, {
                 root: null,
-                rootMargin: '480px 0px',
+                rootMargin: '2400px 0px',
                 threshold: 0
             });
         }
@@ -1102,12 +1124,30 @@
 
     function scheduleReturnRescans() {
         const generation = ++returnRescanGeneration;
-        for (const delay of [400, 1200, 2500, 5000, 8000]) {
-            setTimeout(() => {
-                if (generation !== returnRescanGeneration) return;
-                syncBrowseFeatures();
-            }, delay);
-        }
+        const started = Date.now();
+        let sawPlayback = isPlaybackPage();
+        let feedSeenAt = 0;
+        const tick = () => {
+            if (generation !== returnRescanGeneration) return;
+            if (isPlaybackPage()) sawPlayback = true;
+            const elapsed = Date.now() - started;
+            // Wegklicken: die Adresse ist am Anfang noch die Liste. Nicht sofort wieder starten.
+            const waitForLeave = !sawPlayback && elapsed < 1500;
+            const backOnFeed = feedIsOpen() && !waitForLeave;
+            if (!backOnFeed) {
+                if (sawPlayback) syncBrowseFeatures();
+                feedSeenAt = 0;
+                if (elapsed < 20000) setTimeout(tick, 400);
+                return;
+            }
+            // Favoriten sind wieder da, auch wenn die Adresse noch /watch ist.
+            // YouTube baut die unteren Reihen danach neu. So lange nachsetzen
+            // wie nach einem Neuladen, damit jede Reihe den Button bekommt.
+            syncBrowseFeatures();
+            if (!feedSeenAt) feedSeenAt = Date.now();
+            if (Date.now() - feedSeenAt < 15000) setTimeout(tick, 500);
+        };
+        setTimeout(tick, 200);
     }
 
     function installFeedScrollRescan() {
@@ -1121,7 +1161,7 @@
     }
 
     function syncBrowseFeatures() {
-        if (isPlaybackPage()) {
+        if (!feedIsOpen()) {
             if (browseFeaturesActive || feedMaintenanceEnabled) pauseBrowseFeatures();
             if (!playbackDomCleanupTimer) schedulePlaybackDomCleanup();
             return;
@@ -1596,8 +1636,8 @@
         pauseBrowseFeatures();
         activateNavigationGuard(config.playbackNavGuardMs);
         // Beim Zurück ist die Adresse oft noch /watch, und yt-navigate-finish
-        // bleibt aus. Die ersten Reihen behalten den Button, ab Reihe 4 baut
-        // YouTube neu. Deshalb immer nachprüfen, auch wenn es noch wie ein Video aussieht.
+        // bleibt aus. Die ersten Reihen behalten den Button, darunter baut
+        // YouTube neu. Nachsetzen, sobald die Favoriten sichtbar sind.
         scheduleReturnRescans();
     }
 
