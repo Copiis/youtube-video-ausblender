@@ -5,7 +5,7 @@
 // @name:fr Masqueur de Vidéos YouTube avec Icône 🚫 et Basculeur de Shorts
 // @name:it Nascondi Video YouTube con Icona 🚫 e Interruttore Shorts
 // @namespace https://github.com/Copiis/youtube-video-ausblender
-// @version 2026.12.02
+// @version 2026.12.02c
 // @description Hide videos using YouTube's native "Not interested"; convenient 🚫 button + Shorts toggle
 // @description:de Videos über YouTubes natives "Nicht interessiert" ausblenden; praktischer 🚫-Button + Shorts-Umschalter
 // @description:es Oculta vídeos usando el mecanismo nativo "No me interesa" de YouTube con botón 🚫 + alternador de Shorts
@@ -138,6 +138,7 @@
     function pauseBrowseFeatures() {
         browseFeaturesActive = false;
         feedMaintenanceEnabled = false;
+        hideCenterButton();
         disconnectMastheadObserver();
         disconnectFeedObservers();
         stopAllIntervals();
@@ -179,6 +180,7 @@
         feedMaintenanceEnabled = true;
 
         installHideInteractionGuard();
+        installCenterHideButton();
         observeFeedSections();
         ensureFeedObserver();
         observeMastheadForToggleButton();
@@ -721,7 +723,9 @@
             if (!hideButton) return;
             blockPointerEvent(e);
 
-            const video = hideButton.closest(VIDEO_CONTAINER_SELECTOR);
+            const video = (hideButton._ytAusblenderVideo && hideButton._ytAusblenderVideo.isConnected)
+                ? hideButton._ytAusblenderVideo
+                : hideButton.closest(VIDEO_CONTAINER_SELECTOR);
             if (!video) return;
 
             try {
@@ -855,11 +859,12 @@
             backdropFilter: 'blur(4px)',
             zIndex: '10010',
             position: 'absolute',
-            right: '10px',
-            bottom: '10px',
+            top: '8px',
+            right: '8px',
+            opacity: '0',
+            pointerEvents: 'none',
             margin: '0',
             padding: '0',
-            pointerEvents: 'auto'
         });
 
         const svgNs = 'http://www.w3.org/2000/svg';
@@ -1022,6 +1027,148 @@
         });
     }
 
+    function placeHideButton(mountHost, thumbnailHost, button) {
+        const hostRect = mountHost.getBoundingClientRect();
+        const thumbRect = thumbnailHost.getBoundingClientRect();
+        if (thumbRect.width < 40 || thumbRect.height < 30) return;
+        button.style.top = `${Math.round(thumbRect.top - hostRect.top + 8)}px`;
+        button.style.right = `${Math.round(hostRect.right - thumbRect.right + 8)}px`;
+        button.style.bottom = 'auto';
+        button.style.left = 'auto';
+    }
+
+    function watchHideButtonPlacement(mountHost, thumbnailHost, button) {
+        placeHideButton(mountHost, thumbnailHost, button);
+        button._ytAusblenderThumb = thumbnailHost;
+        if (!mountHost._ytAusblenderResize) {
+            const observer = new ResizeObserver(() => {
+                const current = mountHost.querySelector(':scope > .hide-video-btn');
+                const thumb = current?._ytAusblenderThumb;
+                if (!current?.isConnected || !thumb?.isConnected) return;
+                placeHideButton(mountHost, thumb, current);
+            });
+            observer.observe(mountHost);
+            mountHost._ytAusblenderResize = observer;
+        }
+        mountHost._ytAusblenderResize.observe(thumbnailHost);
+    }
+
+    function bindThumbnailHover(mountHost, thumbnailHost, button) {
+        if (mountHost._ytAusblenderHoverButton === button && button._ytAusblenderThumbBound === thumbnailHost) return;
+        mountHost._ytAusblenderHoverOff?.();
+
+        const showIfOverImage = (event) => {
+            const rect = thumbnailHost.getBoundingClientRect();
+            const overImage = event.clientX >= rect.left && event.clientX <= rect.right
+                && event.clientY >= rect.top && event.clientY <= rect.bottom;
+            const target = event.target;
+            const overButton = target === button || (target && target.nodeType === 1 && button.contains(target));
+            button.classList.toggle('is-visible', overImage || overButton);
+        };
+        const hide = () => button.classList.remove('is-visible');
+
+        mountHost.addEventListener('mousemove', showIfOverImage);
+        mountHost.addEventListener('mouseleave', hide);
+        mountHost._ytAusblenderHoverButton = button;
+        button._ytAusblenderThumbBound = thumbnailHost;
+        mountHost._ytAusblenderHoverOff = () => {
+            mountHost.removeEventListener('mousemove', showIfOverImage);
+            mountHost.removeEventListener('mouseleave', hide);
+        };
+    }
+
+    function wireHideButton(mountHost, thumbnailHost, button) {
+        watchHideButtonPlacement(mountHost, thumbnailHost, button);
+    }
+
+    let centerButton = null;
+    let centerPointer = null;
+    let centerHold = null;
+    let centerInstalled = false;
+
+    function hideCenterButton() {
+        centerHold = null;
+        if (!centerButton) return;
+        centerButton.classList.remove('is-visible');
+        centerButton._ytAusblenderVideo = null;
+    }
+
+    function ensureCenterButton() {
+        if (centerButton?.isConnected) return centerButton;
+        centerButton = createHideButton(userLang === 'de' ? 'Video ausblenden' : 'Hide video');
+        centerButton.classList.add('is-center');
+        document.documentElement.appendChild(centerButton);
+        return centerButton;
+    }
+
+    function pointInRect(x, y, rect) {
+        return x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom;
+    }
+
+    function centerHitAt(x, y) {
+        if (centerHold && centerHold.video.isConnected && pointInRect(x, y, centerHold.rect)) {
+            return centerHold;
+        }
+        const stack = document.elementsFromPoint(x, y);
+        const seen = new Set();
+        for (const el of stack) {
+            if (el === centerButton || el.classList?.contains('hide-video-btn')) continue;
+            const video = el.closest?.(VIDEO_CONTAINER_SELECTOR);
+            if (!video || seen.has(video)) continue;
+            seen.add(video);
+            if (!isButtonableFeedContainer(video)) continue;
+            const thumb = findThumbnailHost(video);
+            if (!thumb) continue;
+            const rect = thumb.getBoundingClientRect();
+            if (rect.width < 40 || rect.height < 30 || !pointInRect(x, y, rect)) continue;
+            return { video, rect };
+        }
+        return null;
+    }
+
+    function showCenterButton(hit) {
+        const button = ensureCenterButton();
+        const size = 56;
+        button.style.left = `${Math.round(hit.rect.left + (hit.rect.width - size) / 2)}px`;
+        button.style.top = `${Math.round(hit.rect.top + (hit.rect.height - size) / 2)}px`;
+        button._ytAusblenderVideo = hit.video;
+        button.classList.add('is-visible');
+        centerHold = hit;
+    }
+
+    function moveCenterButton(x, y) {
+        if (!shouldShowHideButtons()) {
+            hideCenterButton();
+            return;
+        }
+        const hit = centerHitAt(x, y);
+        if (!hit) {
+            hideCenterButton();
+            return;
+        }
+        if (centerButton?._ytAusblenderVideo === hit.video && centerButton.classList.contains('is-visible')) {
+            centerHold = hit;
+            return;
+        }
+        showCenterButton(hit);
+    }
+
+    function installCenterHideButton() {
+        if (centerInstalled) return;
+        centerInstalled = true;
+        ensureCenterButton();
+        document.addEventListener('pointermove', (event) => {
+            if (event.pointerType === 'touch') return;
+            centerPointer = { x: event.clientX, y: event.clientY };
+            moveCenterButton(event.clientX, event.clientY);
+        }, true);
+        window.addEventListener('scroll', () => {
+            centerHold = null;
+            if (!centerPointer) return;
+            moveCenterButton(centerPointer.x, centerPointer.y);
+        }, true);
+    }
+
     function attachHideButton(video) {
         if (!shouldShowHideButtons()) return false;
 
@@ -1031,15 +1178,14 @@
 
             const existingButton = findExistingHideButton(thumbnailHost);
             if (existingButton) {
-                if (isHideButtonInsideAnchor(existingButton)) {
-                    const mountHost = getHideButtonMountHost(thumbnailHost);
-                    if (mountHost) {
-                        thumbnailHost.classList.remove('hide-video-btn-host');
-                        mountHost.classList.add('hide-video-btn-host');
-                        pinButtonHost(mountHost);
-                        mountHost.appendChild(existingButton);
-                    }
+                const mountHost = getHideButtonMountHost(thumbnailHost);
+                if (mountHost && isHideButtonInsideAnchor(existingButton)) {
+                    thumbnailHost.classList.remove('hide-video-btn-host');
+                    mountHost.classList.add('hide-video-btn-host');
+                    pinButtonHost(mountHost);
+                    mountHost.appendChild(existingButton);
                 }
+                if (mountHost) wireHideButton(mountHost, thumbnailHost, existingButton);
                 video.setAttribute('data-hide-button-added', 'true');
                 return false;
             }
@@ -1050,7 +1196,9 @@
             thumbnailHost.classList.remove('hide-video-btn-host');
             mountHost.classList.add('hide-video-btn-host');
             pinButtonHost(mountHost);
-            mountHost.appendChild(createHideButton(userLang === 'de' ? 'Video ausblenden' : 'Hide video'));
+            const button = createHideButton(userLang === 'de' ? 'Video ausblenden' : 'Hide video');
+            mountHost.appendChild(button);
+            wireHideButton(mountHost, thumbnailHost, button);
 
             video.setAttribute('data-hide-button-added', 'true');
             return true;
@@ -1413,14 +1561,30 @@
             align-items: center !important;
             justify-content: center !important;
             cursor: pointer !important;
-            pointer-events: auto !important;
+            pointer-events: none !important;
             position: absolute !important;
-            right: 10px !important;
-            bottom: 10px !important;
-            z-index: 10010 !important;
+            top: 8px;
+            right: 8px;
+            bottom: auto;
+            opacity: 0 !important;
+            z-index: 2147483000 !important;
             box-shadow: 0 2px 10px rgba(0, 0, 0, 0.35) !important;
             backdrop-filter: blur(4px) !important;
-            transition: all 0.2s cubic-bezier(0.4, 0, 0.2, 1) !important;
+            transition: opacity 0.15s ease, transform 0.15s ease, background-color 0.15s ease !important;
+        }
+        .hide-video-btn.is-visible {
+            opacity: 1 !important;
+            pointer-events: auto !important;
+        }
+        .hide-video-btn.is-center {
+            position: fixed !important;
+            right: auto !important;
+            bottom: auto !important;
+            width: 56px !important;
+            height: 56px !important;
+            background-color: rgba(15, 15, 15, 0.78) !important;
+            border-color: rgba(255, 255, 255, 0.85) !important;
+            transition: none !important;
         }
         .shorts-toggle-wrapper {
             display: inline-flex !important;
@@ -1663,6 +1827,7 @@
         try {
             injectStyles();
             setupNavigationListeners();
+            installCenterHideButton();
             if (isPlaybackPage()) {
                 teardownBrowseFeatures();
             } else {
